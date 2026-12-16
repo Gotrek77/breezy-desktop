@@ -40,6 +40,10 @@ export default class BreezyDesktopExtension extends Extension {
         this._follow_threshold_connection = null;
         this._breezy_desktop_running_connection = null;
 
+        // settings key -> 'changed::<key>' handler id, for keybindings actually added
+        this._keybinding_connections = new Map();
+        this._unredirect_disabled = false;
+
         this._state_poll_timeout = null;
         this._pose_has_position = null;
 
@@ -328,6 +332,7 @@ export default class BreezyDesktopExtension extends Extension {
                 } else {
                     Meta.disable_unredirect_for_display(global.display);
                 }
+                this._unredirect_disabled = true;
 
                 this._add_settings_keybinding('recenter-display-shortcut', this._recenter_display.bind(this));
                 this._add_settings_keybinding('toggle-display-distance-shortcut', this._virtual_displays_actor._change_distance.bind(this._virtual_displays_actor));
@@ -394,7 +399,7 @@ export default class BreezyDesktopExtension extends Extension {
             );
                     
             // Connect to the 'changed' signal for the keybinding property
-            this.settings.connect(`changed::${settings_key}`, () => {
+            const connection = this.settings.connect(`changed::${settings_key}`, () => {
                 try {
                     // Remove the old keybinding
                     Main.wm.removeKeybinding(settings_key);
@@ -411,9 +416,22 @@ export default class BreezyDesktopExtension extends Extension {
                     Globals.logger.log(`[ERROR] BreezyDesktopExtension _add_settings_keybinding settings binding lambda ${e.message}\n${e.stack}`);
                 }
             });
+            this._keybinding_connections.set(settings_key, connection);
         } catch (e) {
             Globals.logger.log(`[ERROR] BreezyDesktopExtension _add_settings_keybinding ${e.message}\n${e.stack}`);
         }
+    }
+
+    // Reverts _add_settings_keybinding; no-op for keybindings that were never added, so mutter
+    // doesn't warn about removing non-existent keybindings, and the 'changed' handler doesn't
+    // outlive the effect and re-add a keybinding bound to destroyed actors.
+    _remove_settings_keybinding(settings_key) {
+        const connection = this._keybinding_connections.get(settings_key);
+        if (connection === undefined) return;
+
+        this.settings.disconnect(connection);
+        this._keybinding_connections.delete(settings_key);
+        Main.wm.removeKeybinding(settings_key);
     }
 
     _write_control(key, value) {
@@ -629,15 +647,19 @@ export default class BreezyDesktopExtension extends Extension {
 
             if (Globals.data_stream.smooth_follow_enabled) this._toggle_follow_mode();
 
-            Main.wm.removeKeybinding('recenter-display-shortcut');
-            Main.wm.removeKeybinding('toggle-display-distance-shortcut');
-            Main.wm.removeKeybinding('toggle-follow-shortcut');
-            Main.wm.removeKeybinding('cursor-to-focused-display-shortcut');
-            
-            if (global.compositor?.enable_unredirect) {
-                global.compositor.enable_unredirect();
-            } else {
-                Meta.enable_unredirect_for_display(global.display);
+            this._remove_settings_keybinding('recenter-display-shortcut');
+            this._remove_settings_keybinding('toggle-display-distance-shortcut');
+            this._remove_settings_keybinding('toggle-follow-shortcut');
+            this._remove_settings_keybinding('cursor-to-focused-display-shortcut');
+
+            // only re-enable if we disabled it, unbalanced calls trip mutter's unredirect counter
+            if (this._unredirect_disabled) {
+                if (global.compositor?.enable_unredirect) {
+                    global.compositor.enable_unredirect();
+                } else {
+                    Meta.enable_unredirect_for_display(global.display);
+                }
+                this._unredirect_disabled = false;
             }
 
             for (let settings_key of this._effect_settings_bindings) {
@@ -675,21 +697,6 @@ export default class BreezyDesktopExtension extends Extension {
                 this.settings.disconnect(this._follow_threshold_connection);
                 this._follow_threshold_connection = null;
             }
-            if (this._virtual_displays_overlay) {
-                if (this._virtual_displays_actor) {
-                    this._virtual_displays_overlay.set_child(null);
-                    this._virtual_displays_actor.destroy();
-                    this._virtual_displays_actor = null;
-                }
-
-                global.stage.remove_child(this._virtual_displays_overlay);
-                this._virtual_displays_overlay.destroy();
-                this._virtual_displays_overlay = null;
-            }
-            if (this._cursor_manager) {
-                this._cursor_manager.disable();
-                this._cursor_manager = null;
-            }
 
             // this should always be done at the end of this function after the widescreen settings binding is removed,
             // so it doesn't reset the setting to false
@@ -703,6 +710,35 @@ export default class BreezyDesktopExtension extends Extension {
             }
         } catch (e) {
             Globals.logger.log(`[ERROR] BreezyDesktopExtension _effect_disable ${e.message}\n${e.stack}`);
+        } finally {
+            // always runs: a leftover overlay or cursor clone (system cursor hidden, unfocus inhibited)
+            // leaves the session without working pointer/keyboard focus
+            this._destroy_effect_actors();
+        }
+    }
+
+    // The cursor manager goes first: its cursor clone lives inside the virtual displays actor tree,
+    // so destroying that tree first leaves the cursor manager operating on destroyed actors.
+    _destroy_effect_actors() {
+        try {
+            if (this._cursor_manager) {
+                this._cursor_manager.disable();
+                this._cursor_manager = null;
+            }
+        } catch (e) {
+            Globals.logger.log(`[ERROR] BreezyDesktopExtension _destroy_effect_actors cursor ${e.message}\n${e.stack}`);
+        }
+
+        if (this._virtual_displays_overlay) {
+            if (this._virtual_displays_actor) {
+                this._virtual_displays_overlay.set_child(null);
+                this._virtual_displays_actor.destroy();
+                this._virtual_displays_actor = null;
+            }
+
+            global.stage.remove_child(this._virtual_displays_overlay);
+            this._virtual_displays_overlay.destroy();
+            this._virtual_displays_overlay = null;
         }
     }
 
@@ -726,7 +762,7 @@ export default class BreezyDesktopExtension extends Extension {
                 Globals.data_stream.disconnect(this._breezy_desktop_running_connection);
                 this._breezy_desktop_running_connection = null;
             }
-            Main.wm.removeKeybinding('toggle-xr-effect-shortcut');
+            this._remove_settings_keybinding('toggle-xr-effect-shortcut');
             Gio.Settings.unbind(this.settings, 'debug');
             Gio.Settings.unbind(this.settings, 'use-optimal-monitor-config');
             Gio.Settings.unbind(this.settings, 'headset-as-primary');

@@ -106,7 +106,13 @@ export class CursorManager {
         if (this._mouseSprite) {
             this._mouseSprite.content = null;
             if (this._cursorRoot) this._cursorRoot.remove_child(this._mouseSprite);
+            this._mouseSprite.destroy();
         }
+
+        // destroy() also unparents it from the monitor actor it was added to, otherwise the
+        // clone stays orphaned in the stage tree ("Can't update stage views actor unnamed [ClutterActor]")
+        if (this._cursorRoot) this._cursorRoot.destroy();
+        this.onMonitorIndex = undefined;
 
         this._cursorTracker = null;
         this._mouseSprite = null;
