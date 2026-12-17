@@ -64,6 +64,7 @@ breezydesktop_sources = [
   'updatechecker.py',
   'virtualdisplay.py',
   'virtualdisplaymanager.py',
+  'virtualdisplayrow.py',
   'verify.py',
   'window.py'
 ]
